@@ -124,6 +124,10 @@ From the original checkout, run `git pull && ./install.sh` to update the command
 
 Run `./install.sh --uninstall` to remove the command link and the Synodos skill files. A skill you have edited stays in place. Your history stays in `~/.synodos`.
 
+## Tests
+
+`python3 -m unittest discover tests` runs the whole suite with a fake `herdr`. It leaves your real chats alone and needs Python 3.10 or newer.
+
 *Synodos* comes from the Greek σύνοδος, “a coming together.”
 
 nbweave · [MIT license](LICENSE)
