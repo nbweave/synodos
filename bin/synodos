@@ -1,0 +1,1197 @@
+#!/usr/bin/env python3
+"""synodos — shared chat channel for terminal AI agents, with herdr pings.
+
+Design: an append-only JSONL log is the durable, human-readable channel.
+Heavy content lives in the file; only a tiny "ping" is injected into the
+recipient's herdr pane to wake it. See: synodos COMMAND --help.
+"""
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import textwrap
+import threading
+import time
+import unicodedata
+from contextlib import contextmanager
+from datetime import datetime, timezone
+
+__version__ = "1.0.0"
+
+HOME = os.path.expanduser("~")
+CHAT_HOME = os.environ.get("SYNODOS_HOME", os.path.join(HOME, ".synodos"))
+LOCKFILE = os.path.join(CHAT_HOME, ".lock")
+WAITER_LOCK_DIR = os.path.join(HOME, ".cache", "synodos")
+# Delivery journal: one line per ping event (queued, delivered, retry, failed,
+# timeout, already read). The detached waiter has no terminal, so this file is
+# the only trace of what it did.
+DELIVERY_LOG = os.path.join(CHAT_HOME, "delivery.log")
+DELIVERY_LOG_MAX_BYTES = 1_000_000          # rotated into delivery.log.1 beyond this
+# A busy recipient can stay busy for a long time (a swarm run, say), so the waiter
+# waits up to a day. It exits as soon as the ping is delivered or the message is read.
+WAITER_TIMEOUT_MS = 24 * 60 * 60 * 1000
+WAITER_FAST_POLL_S = 1.5                    # first minutes: react quickly
+WAITER_FAST_PHASE_S = 120
+WAITER_SLOW_POLL_S = 10                     # afterwards one herdr query per 10 s is enough
+DELIVERY_ATTEMPTS = 3                       # herdr failed to inject the ping: retry
+DELIVERY_RETRY_PAUSE_S = 5
+
+# Active channel. Defaults to 'main' (global lobby / backward-compat: the same
+# chat.jsonl and cursors/ as before). Reset in main() from
+# --channel / env SYNODOS_CHANNEL ('auto' = per-project auto channel).
+CHANNEL = "main"
+
+# Name of the person in the chat. Everyone else is an agent.
+HUMAN = "human"
+
+
+def _is_ru():
+    """Messages are English; Russian when SYNODOS_LANG=ru or the locale is Russian."""
+    lang = (os.environ.get("SYNODOS_LANG") or os.environ.get("LC_ALL")
+            or os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or "")
+    return lang.lower().startswith("ru")
+
+
+def _t(en, ru):
+    return ru if _is_ru() else en
+
+
+def _slugify(s):
+    s = unicodedata.normalize("NFC", str(s))
+    s = re.sub(r"[^\w.-]+", "-", s).strip("-.").lower()   # letters of any alphabet stay
+    return (s or "proj")[:64]          # length cap: the channel filename must not fail with ENAMETOOLONG
+
+
+def _lock_slug(s):
+    """Short filesystem-safe token for waiter lock filenames.
+
+    `_slugify` alone can map different names to the same token, so include a stable hash to avoid cross-recipient lock collisions.
+    """
+    raw = str(s or "")
+    slug = _slugify(raw)
+    h = hashlib.sha1(raw.encode("utf-8", "surrogatepass")).hexdigest()[:10]
+    return f"{slug}-{h}"
+
+
+def _waiter_lock_path(channel, recipient):
+    ch = _lock_slug(channel or "main")
+    rec = _lock_slug(_canonical_name(recipient) or recipient or "unknown")
+    return os.path.join(WAITER_LOCK_DIR, f"waiter.{ch}.{rec}.lock")
+
+
+def _try_acquire_waiter_lock(channel, recipient):
+    """Acquire the per-(channel, recipient) waiter lock, or return None if held."""
+    os.makedirs(WAITER_LOCK_DIR, exist_ok=True)
+    fh = open(_waiter_lock_path(channel, recipient), "a")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        fh.close()
+        return None
+    except OSError:
+        fh.close()
+        raise
+    return fh
+
+
+def _detect_project_root():
+    """Root of the current project: git top-level if available, else cwd."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", os.getcwd(), "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=3)
+        if out.returncode == 0 and out.stdout.strip():
+            return out.stdout.strip()
+    except Exception:
+        pass
+    return os.getcwd()
+
+
+def _auto_channel():
+    """Stable per-project channel slug: basename + sha6(realpath).
+    Two different projects with the same name won't mix (different path hash)."""
+    root = os.path.realpath(_detect_project_root())
+    base = _slugify(os.path.basename(root) or "proj")
+    h = hashlib.sha1(root.encode("utf-8")).hexdigest()[:6]
+    return f"{base}-{h}"
+
+
+def _workspace_channel():
+    """Derive the channel from the herdr workspace of the current pane.
+    Prefer the workspace's human-readable label; fall back to its id (always
+    present and unique). Returns None if not running inside a herdr pane, so
+    the caller can fall back to the global 'main' lobby."""
+    pane = os.environ.get("HERDR_PANE_ID")     # e.g. "w3:p4"
+    if not pane or ":" not in pane:
+        return None
+    wsid = pane.split(":", 1)[0]               # workspace id, e.g. "w3"
+    label = None
+    try:
+        out = subprocess.run(["herdr", "workspace", "get", wsid],
+                             capture_output=True, text=True, timeout=3)
+        if out.returncode == 0:
+            ws = json.loads(out.stdout).get("result", {}).get("workspace", {})
+            label = ws.get("label")
+    except Exception:
+        label = None
+    if label:
+        slug = _slugify(label)
+        # ignore empty / placeholder (pure-number) / reserved labels
+        if slug and not slug.isdigit() and slug != "main":
+            return slug
+    return _slugify(wsid)                       # fallback: unique id, e.g. "w3"
+
+
+def _resolve_channel(arg=None):
+    ch = arg or os.environ.get("SYNODOS_CHANNEL")
+    if not ch:
+        # default: the herdr workspace (label -> id); global 'main' lobby off-herdr
+        return _workspace_channel() or "main"
+    if ch == "auto":
+        return _auto_channel()
+    if ch == "main":
+        return "main"
+    return _slugify(ch)
+
+
+def _log_path(channel=None):
+    ch = channel or CHANNEL
+    if ch == "main":
+        return os.path.join(CHAT_HOME, "chat.jsonl")        # back-compat
+    return os.path.join(CHAT_HOME, "channels", f"{ch}.jsonl")
+
+
+def _cursor_dir(channel=None):
+    ch = channel or CHANNEL
+    if ch == "main":
+        return os.path.join(CHAT_HOME, "cursors")            # back-compat
+    return os.path.join(CHAT_HOME, "cursors", ch)
+
+
+def _participants_path(channel=None):
+    """Optional, PER-CHANNEL (per-project) roles/display file. NOT global and NOT
+    required: the participant set is derived live from herdr; this file only exists
+    to persist a role or display label for a specific project/channel, on demand."""
+    ch = channel or CHANNEL
+    return os.path.join(CHAT_HOME, "channels", f"{ch}.participants.json")
+
+
+@contextmanager
+def _lock():
+    """Cross-process lock (flock) for race-free log/cursor writes.
+    If the lock file is unavailable (sandbox) — degrade to no locking."""
+    f = None
+    try:
+        f = open(LOCKFILE, "a")
+        fcntl.flock(f, fcntl.LOCK_EX)
+    except Exception:
+        f = None
+    try:
+        yield
+    finally:
+        if f is not None:
+            try:
+                fcntl.flock(f, fcntl.LOCK_UN)
+            except Exception:
+                pass
+            f.close()
+
+def _now():
+    return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def _dlog(event, **fields):
+    """Append one line to the delivery journal. Best-effort: never raises."""
+    try:
+        os.makedirs(CHAT_HOME, exist_ok=True)
+        try:
+            if os.path.getsize(DELIVERY_LOG) > DELIVERY_LOG_MAX_BYTES:
+                os.replace(DELIVERY_LOG, DELIVERY_LOG + ".1")
+        except OSError:
+            pass
+        parts = [_now(), f"channel={CHANNEL}", f"event={event}"]
+        for k, v in fields.items():
+            if v is not None:
+                parts.append(f"{k}={' '.join(str(v).split())}")   # one line per event
+        with open(DELIVERY_LOG, "a", encoding="utf-8") as f:
+            f.write(" ".join(parts) + "\n")
+    except Exception:
+        pass
+
+
+def _ensure():
+    os.makedirs(CHAT_HOME, exist_ok=True)
+    os.makedirs(_cursor_dir(), exist_ok=True)
+    log = _log_path()
+    os.makedirs(os.path.dirname(log), exist_ok=True)
+    if not os.path.exists(log):
+        open(log, "a").close()
+    # No participants file is created: the participant set is derived live from
+    # herdr. A per-channel roles file is written only on demand (see cmd_set_role).
+
+
+def _load_participants():
+    """The participant set is DERIVED LIVE from herdr (whoever is reachable now).
+    An optional per-channel file only overlays persisted role/display labels.
+    There is no global registry and no required file."""
+    _ensure()
+    cfg = {"channel": CHANNEL, "participants": {}}
+    path = _participants_path()
+    if os.path.exists(path):
+        try:
+            with open(path) as f:
+                cfg = json.load(f)
+        except Exception:
+            # a corrupt roles file must not take down the chat: try .bak, else empty
+            try:
+                with open(path + ".bak") as f:
+                    cfg = json.load(f)
+            except Exception:
+                cfg = {"channel": CHANNEL, "participants": {}}
+    parts = cfg.setdefault("participants", {})
+    for label in _herdr_agents():
+        if label == "chat":                 # pseudo-agent = the channel, not a peer
+            continue
+        parts.setdefault(label, {}).setdefault("herdr_target", label)
+    return cfg
+
+
+def _save_participants(cfg):
+    """Persist ONLY meaningful entries (those carrying a role or display) to the
+    per-channel file; purely derived entries are dropped so the file stays minimal
+    and per-project. If nothing is left to persist, remove the file entirely."""
+    path = _participants_path()
+    parts = cfg.get("participants", {})
+    keep = {n: m for n, m in parts.items() if m.get("role") or m.get("display")}
+    if not keep:
+        if os.path.exists(path):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        return
+    out = {"channel": cfg.get("channel", CHANNEL), "participants": keep}
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with _lock(), open(path, "w") as f:
+        json.dump(out, f, indent=2, ensure_ascii=False)
+
+
+def _my_pane():
+    return os.environ.get("HERDR_PANE_ID")
+
+
+def _canonical_name(name):
+    """Normalize human/viewer aliases to the canonical chat name."""
+    if name is None:
+        return None
+    s = str(name).strip()
+    if s.lower() in ("viewer", "view", "human", "user", "n", "h"):
+        return HUMAN
+    return s
+
+
+def _pane_agent_label(pane=None):
+    """Which herdr-agent label belongs to this pane — for auto-detecting 'me'.
+    Ignore the pseudo-agent 'chat' (that is the channel itself, not a participant)."""
+    pane = pane or _my_pane()
+    if not pane:
+        return None
+    for label, info in _herdr_agents().items():
+        if info.get("pane") == pane and label != "chat":
+            return _canonical_name(label)
+    return None
+
+
+def _read_log():
+    msgs = []
+    log = _log_path()
+    if not os.path.exists(log):
+        return msgs
+    with open(log, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                msgs.append(json.loads(line))
+            except Exception:
+                continue
+    return msgs
+
+
+def _next_seq(msgs):
+    return (max((m.get("seq", 0) for m in msgs), default=0)) + 1
+
+
+def _cursor_path(me):
+    return os.path.join(_cursor_dir(), f"{me}.cursor")
+
+
+def _get_cursor(me):
+    p = _cursor_path(me)
+    if not os.path.exists(p):
+        return 0
+    try:
+        return int(open(p).read().strip() or "0")
+    except Exception:
+        return 0
+
+
+def _set_cursor(me, seq):
+    # best-effort: a sandboxed agent may not be able to write its cursor;
+    # that's fine — reading still works, it just won't advance.
+    # ATOMIC: write to a temp file and os.replace — a reader never sees an
+    # empty/half-written cursor (otherwise a race would reset it to 0 and the
+    # agent would re-read the whole history).
+    try:
+        os.makedirs(_cursor_dir(), exist_ok=True)
+        path = _cursor_path(me)
+        tmp = f"{path}.{os.getpid()}.tmp"
+        with open(tmp, "w") as f:
+            f.write(str(seq))
+        os.replace(tmp, path)
+    except OSError as e:
+        print(_t(f"  (cursor not saved: {e}; reading works, but the position does not move)", f"  (курсор не сохранён: {e}; чтение работает, но не двигается)"),
+              file=sys.stderr)
+
+
+def _herdr_agents():
+    """Return live agents keyed by their unique explicit herdr name.
+
+    Herdr's technical ``agent`` label is not necessarily unique (for example,
+    two Claude panes can both report ``agent=claude``).  The explicit ``name``
+    is the recipient identity when present and takes precedence over an unnamed
+    pane's technical-label fallback. Technical aliases remain ambiguous when
+    more than one live agent has that kind and none explicitly owns the name.
+    """
+    return _herdr_agents_checked()[0]
+
+
+def _herdr_agents_checked():
+    """Like _herdr_agents(), plus why herdr gave nothing: (agents, error).
+    error is None when herdr answered (even with no agents) and a short text
+    when the herdr call itself failed, so callers can tell an offline agent
+    from herdr not responding."""
+    try:
+        out = subprocess.run(
+            ["herdr", "agent", "list"], capture_output=True, text=True, timeout=5
+        )
+        if out.returncode != 0:
+            err = " ".join((out.stderr or out.stdout or "").split())[:200]
+            return {}, f"herdr exit {out.returncode}" + (f": {err}" if err else "")
+        data = json.loads(out.stdout)
+        agents = data.get("result", {}).get("agents", [])
+        result = {}
+        unnamed = {}
+        kind_counts = {}
+        for a in agents:
+            technical = a.get("agent")
+            if not technical:
+                continue
+            kind_counts[technical] = kind_counts.get(technical, 0) + 1
+            name = a.get("name")
+            info = {"pane": a.get("pane_id"), "status": a.get("agent_status"),
+                    "agent": technical}
+            if not name:
+                unnamed.setdefault(technical, info)
+                continue
+            if name in result:
+                # Do not silently select either pane if explicit names collide.
+                result[name] = {"ambiguous": True, "agent": technical}
+            else:
+                result[name] = info
+        for technical, info in unnamed.items():
+            if technical not in result:
+                result[technical] = (info if kind_counts[technical] == 1 else
+                                     {"ambiguous": True, "agent": technical})
+        return result, None
+    except Exception as e:
+        return {}, f"{type(e).__name__}: {e}"[:200]
+
+
+def _resolve_herdr_agent(agents, target):
+    """Resolve an explicit name, or an unambiguous technical agent alias."""
+    if not target:
+        return None
+    direct = agents.get(target)
+    if direct is not None:
+        return None if direct.get("ambiguous") else direct
+    matches = [info for info in agents.values()
+               if not info.get("ambiguous") and info.get("agent") == target]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _is_ready(status):
+    """Ready to accept a live ping: free (idle) or finished its turn (done).
+    working/blocked/unknown — do not disturb."""
+    return status in ("idle", "done")
+
+
+def _ping_text(recipient, frm, seq, channel="main"):
+    # embed the channel in the commands so the recipient reads EXACTLY the channel
+    # the message was posted to (important when agents are on mixed channels).
+    ch = f" --channel {channel or 'main'}"
+    where = f"channel '{channel}'" if channel and channel != "main" else "the shared chat"
+    return (
+        f"<synodos-ping from=\"{frm}\" seq=\"{seq}\" channel=\"{channel}\"> "
+        f"New message in {where}. "
+        f"Read: synodos read --me {recipient}{ch} | "
+        f"Reply only if you have something substantive: "
+        f"synodos send \"<text>\" --from {recipient}{ch} | "
+        f"Address one agent with --to NAME (without --to it pings everyone) "
+        f"</synodos-ping>"
+    )
+
+
+def _deliver_once(recipient, pane, frm, seq, channel="main"):
+    """Inject one ping into the pane. Returns (ok, error_text)."""
+    try:
+        result = subprocess.run(["herdr", "agent", "prompt", pane,
+                                 _ping_text(recipient, frm, seq, channel)],
+                                timeout=5, capture_output=True, text=True)
+        if result.returncode != 0:
+            err = " ".join((result.stderr or result.stdout or "").split())[:200]
+            return False, f"herdr exit {result.returncode}" + (f": {err}" if err else "")
+        return True, None
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"[:200]
+
+
+def _deliver_now(recipient, pane, frm, seq, channel="main"):
+    """Deliver a ping to the pane (agent is already idle). Returns a report string."""
+    ok, err = _deliver_once(recipient, pane, frm, seq, channel)
+    if ok:
+        return _t(f"  → ping delivered to '{recipient}' ({pane})", f"  → пинг доставлен '{recipient}' ({pane})")
+    return _t(f"  ! {recipient}: ping not delivered ({err})", f"  ! {recipient}: пинг не доставлен ({err})")
+
+
+def _spawn_waiter(recipient, frm, seq, channel="main", timeout_ms=WAITER_TIMEOUT_MS):
+    """Detached process: waits for the recipient to go idle and delivers, without blocking us.
+    Returns 'spawned', 'active' (a waiter for this recipient already runs and covers
+    this message too) or 'error: ...'."""
+    try:
+        lock_fh = _try_acquire_waiter_lock(channel, recipient)
+    except Exception:
+        # Lock I/O failure should not lose a ping; fall back to the old behavior.
+        lock_fh = False
+    if lock_fh is None:
+        return "active"
+    if lock_fh:
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        try:
+            lock_fh.close()
+        except Exception:
+            pass
+    try:
+        subprocess.Popen(
+            [sys.executable, os.path.abspath(__file__), "_deliver-when-idle",
+             "--me", recipient, "--from", frm, "--seq", str(seq),
+             "--channel", channel, "--timeout", str(timeout_ms)],
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            stdin=subprocess.DEVNULL, start_new_session=True)
+    except Exception as e:
+        return f"error: {type(e).__name__}: {e}"[:200]
+    return "spawned"
+
+
+def _report_chat_presence(summary, seq):
+    """Show the chat itself as a 'chat' agent in the herdr sidebar with a custom-status.
+    Uses HERDR_PANE_ID (present in herdr panes)."""
+    pane = os.environ.get("HERDR_PANE_ID")
+    if not pane:
+        return
+    try:
+        subprocess.run(
+            ["herdr", "pane", "report-agent", pane, "--source", "synodos",
+             "--agent", "chat", "--state", "idle", "--custom-status", summary,
+             "--seq", str(seq)],
+            capture_output=True, text=True, timeout=4)
+    except Exception:
+        pass
+
+
+def _release_chat_presence():
+    pane = os.environ.get("HERDR_PANE_ID")
+    if not pane:
+        return
+    try:
+        subprocess.run(["herdr", "pane", "release-agent", pane, "--source",
+                        "synodos", "--agent", "chat"],
+                       capture_output=True, text=True, timeout=4)
+    except Exception:
+        pass
+
+
+def _presence_summary(msgs):
+    if not msgs:
+        return _t("💬 empty", "💬 пусто")
+    m = msgs[-1]
+    txt = (m.get("text", "") or "").replace("\n", " ")
+    return f"💬 {m.get('from','?')}: {txt[:40]}"
+
+
+def cmd_init(args):
+    _ensure()
+    print(_t(f"Channel '{CHANNEL}' is ready: {CHAT_HOME}", f"Канал '{CHANNEL}' готов: {CHAT_HOME}"))
+    print(_t(f"  log:          {_log_path()}", f"  лог:            {_log_path()}"))
+    print(_t(f"  cursors:      {_cursor_dir()}", f"  курсоры:        {_cursor_dir()}"))
+    print(_t(f"  roles:        {_participants_path()}  (created on demand)", f"  роли :{_participants_path()}  (создаётся по необходимости)"))
+    p = _load_participants()
+    print(_t("  participants (live from herdr):", "  участники (live из herdr):"), ", ".join(p.get("participants", {}).keys()) or "—")
+
+
+def cmd_join(args):
+    """Connect THIS session to the channel: auto-detect the name from the herdr
+    pane, register the participant, set the cursor and announce. Idempotent —
+    safe to call on every session start (including from a wrapper)."""
+    me = _canonical_name(args.me or os.environ.get("SYNODOS_ME") or _pane_agent_label())
+    if not me:
+        sys.exit(_t("join: could not detect a name. Pass --me NAME, run it inside "
+                 "an agent's herdr pane, or set SYNODOS_ME.", "join: не смог определить имя. Укажи --me NAME "
+                 "(или запусти внутри herdr-панели агента, либо задай env SYNODOS_ME)."))
+    _ensure()
+    agents = _herdr_agents()
+    # No registry write: membership is derived live from herdr. join just sets the
+    # cursor and announces; a persisted role/display (if any) is set via set-role.
+    parts = _load_participants().get("participants", {})
+    # cursor: --from-now (silently swallow history) or catch-up (default,
+    # you'll see everything unread on the first read).
+    last = _next_seq(_read_log()) - 1
+    if args.from_now and last >= 0:
+        _set_cursor(me, last)
+    # announce (unless disabled) + presence in the herdr sidebar
+    if not args.silent:
+        _post(me, args.announce or _t(f"{me} is here 👋", f"{me} на связи 👋"), to=None, ping=not args.no_ping)
+    print(_t(f"✓ join: '{me}' in channel '{CHANNEL}'  (log: {_log_path()})", f"✓ join: '{me}' в канале '{CHANNEL}'  (лог: {_log_path()})"))
+    print(_t(f"  participants: {', '.join(parts.keys())}", f"  участники: {', '.join(parts.keys())}"))
+    if agents.get(me, {}).get("ambiguous"):
+        print(_t(f"  ! several herdr agents are called '{me}': give each its own name with herdr agent rename",
+                 f"  ! в herdr несколько агентов с именем '{me}': дай каждому своё через herdr agent rename"))
+    elif me in agents:
+        print(_t(f"  herdr pane: {agents[me]['pane']}  (status {agents[me]['status']})", f"  herdr-панель: {agents[me]['pane']}  (статус {agents[me]['status']})"))
+    else:
+        print(_t("  (no herdr pane with this name yet; pings will arrive once it appears)", "  (панель с таким label в herdr не вижу — пинги дойдут, когда появится)"))
+
+
+def _queue_note(r, why, state, later):
+    """What send prints when the ping goes to a background waiter."""
+    if state == "spawned":
+        return f"  ⏳ {r}: {why}, {later}"
+    if state == "active":
+        return _t(f"  ⏳ {r}: {why}, a ping is already waiting and covers this message", f"  ⏳ {r}: {why} — пинг уже ждёт доставки и покроет это сообщение")
+    return _t(f"  ! {r}: {why}; background delivery did not start ({state}), will see it on the next read", f"  ! {r}: {why}; фоновая доставка не запустилась ({state}) — увидит при следующем чтении")
+
+
+def _post(frm, text, to=None, ping=True, quiet=False):
+    """Append a message (race-free) and deliver status-aware pings. Returns the record.
+
+    Delivery doesn't block for long: idle recipients get the ping immediately, busy
+    ones via a detached waiter process (delivers as soon as the agent frees up)."""
+    frm = _canonical_name(frm)
+    cfg = _load_participants()
+    parts = cfg.get("participants", {})
+    if to is None:                            # None = broadcast; [] = addressed to nobody
+        to = [n for n in parts if n != frm]  # broadcast to everyone else
+    # scrub possible surrogates so the utf-8 write never fails
+    text = text.encode("utf-8", "replace").decode("utf-8")
+    with _lock():
+        msgs = _read_log()
+        seq = _next_seq(msgs)
+        rec = {"seq": seq, "ts": _now(), "from": frm, "to": to, "text": text}
+        log = _log_path()
+        os.makedirs(os.path.dirname(log), exist_ok=True)
+        with open(log, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+    if not quiet:
+        print(_t(f"✓ sent (seq {seq}) from '{frm}' → {', '.join(to) or '(nobody)'}", f"✓ отправлено (seq {seq}) от '{frm}' → {', '.join(to) or '(никому)'}"))
+    if ping:
+        agents, herdr_err = _herdr_agents_checked()
+        for r in to:
+            target = parts.get(r, {}).get("herdr_target", r)
+            if not target:        # human/bridge — nobody to ping
+                continue
+            if herdr_err:         # herdr itself did not answer: that is not "offline"
+                state = _spawn_waiter(r, frm, seq, CHANNEL)
+                _dlog("queued", to=r, seq=seq, sender=frm, why="herdr-error",
+                      error=herdr_err, waiter=state)
+                if not quiet:
+                    print(_queue_note(r, _t(f"herdr does not answer ({herdr_err})", f"herdr не отвечает ({herdr_err})"), state,
+                                      _t("will deliver when it does", "доставлю, когда ответит")))
+                continue
+            info = _resolve_herdr_agent(agents, target)
+            if not info or not info.get("pane"):
+                _dlog("offline", to=r, seq=seq, sender=frm)
+                if not quiet:
+                    print(_t(f"  ! {r}: offline, will see it on the next read", f"  ! {r}: офлайн — увидит при следующем чтении"))
+                continue
+            if _is_ready(info.get("status")):
+                ok, err = _deliver_once(r, info["pane"], frm, seq, CHANNEL)
+                if ok:
+                    _dlog("delivered", to=r, seq=seq, sender=frm, pane=info["pane"], waited="0s")
+                    if not quiet:
+                        print(_t(f"  → ping delivered to '{r}' ({info['pane']})", f"  → пинг доставлен '{r}' ({info['pane']})"))
+                    continue
+                state = _spawn_waiter(r, frm, seq, CHANNEL)     # the waiter retries
+                _dlog("attempt-failed", to=r, seq=seq, sender=frm, attempt="send", error=err,
+                      waiter=state)
+                if not quiet:
+                    print(_queue_note(r, _t(f"ping not delivered ({err})", f"пинг не доставлен ({err})"), state, _t("will retry in the background", "повторю в фоне")))
+            else:                 # busy — don't disturb, deliver once it frees up
+                state = _spawn_waiter(r, frm, seq, CHANNEL)
+                _dlog("queued", to=r, seq=seq, sender=frm, status=info.get("status"), waiter=state)
+                if not quiet:
+                    print(_queue_note(r, _t(f"busy ({info.get('status')})", f"занят ({info.get('status')})"), state,
+                                      _t("will deliver once it is free", "доставлю, как освободится")))
+    return rec
+
+
+def _pending_for(me, after_seq):
+    """Unread messages addressed to `me` and newer than after_seq.
+    Returns (pending, last_seq_in_log). Unread means above me's read cursor,
+    which only `synodos read` moves (`peek` does not)."""
+    msgs = _read_log()
+    last = msgs[-1].get("seq", 0) if msgs else 0
+    floor = max(_get_cursor(me), after_seq)
+    pending = [m for m in msgs
+               if m.get("seq", 0) > floor and m.get("from") != me
+               and me in (m.get("to") or [])]
+    return pending, last
+
+
+def _waited(start):
+    return f"{int(time.monotonic() - start)}s"
+
+
+def _wait_and_deliver(me, target, after_seq, timeout_s):
+    """One waiting round of the detached waiter. Returns (outcome, last_seq_seen)."""
+    start = time.monotonic()
+    failures = 0
+    herdr_down = False
+    last_seen = after_seq
+    seq = after_seq + 1
+    while time.monotonic() - start < timeout_s:
+        pending, last_seen = _pending_for(me, after_seq)
+        if not pending:                       # read meanwhile (synodos read): no ping needed
+            _dlog("already-read", to=me, seq=seq, waited=_waited(start))
+            return "read", last_seen
+        m = pending[-1]                       # one ping for the newest unread message
+        seq = m.get("seq")
+        agents, err = _herdr_agents_checked()
+        if err:
+            if not herdr_down:
+                _dlog("herdr-error", to=me, seq=seq, error=err)
+            herdr_down = True
+        else:
+            if herdr_down:
+                _dlog("herdr-back", to=me, seq=seq)
+            herdr_down = False
+            info = _resolve_herdr_agent(agents, target) or {}
+            if _is_ready(info.get("status")) and info.get("pane"):
+                ok, derr = _deliver_once(me, info["pane"], m.get("from"), seq, CHANNEL)
+                if ok:
+                    _dlog("delivered", to=me, seq=seq, sender=m.get("from"), pane=info["pane"],
+                          waited=_waited(start))
+                    return "delivered", max(last_seen, seq)
+                failures += 1
+                _dlog("attempt-failed", to=me, seq=seq, attempt=f"bg-{failures}/{DELIVERY_ATTEMPTS}",
+                      error=derr)
+                if failures >= DELIVERY_ATTEMPTS:
+                    _dlog("failed", to=me, seq=seq, attempts=f"bg-{failures}")
+                    return "failed", last_seen
+                time.sleep(DELIVERY_RETRY_PAUSE_S)
+                continue
+        elapsed = time.monotonic() - start
+        time.sleep(WAITER_FAST_POLL_S if elapsed < WAITER_FAST_PHASE_S else WAITER_SLOW_POLL_S)
+    _dlog("timeout", to=me, seq=seq, waited=_waited(start))
+    return "timeout", last_seen
+
+
+def _release_lock(fh):
+    if fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        except Exception:
+            pass
+        try:
+            fh.close()
+        except Exception:
+            pass
+
+
+def cmd__deliver_when_idle(args):
+    """Hidden command, the detached waiter: polls herdr until the recipient is ready
+    (idle/done), delivers ONE ping for its newest unread message and exits. Exits
+    without a ping if the recipient has read everything meanwhile. While it runs it
+    holds the per-recipient lock, so later messages to the same recipient start no
+    waiters of their own: this one covers them. Every step goes to DELIVERY_LOG."""
+    me = args.me
+    try:
+        lock_fh = _try_acquire_waiter_lock(CHANNEL, me)
+    except Exception:
+        # Do not drop delivery if the lock path is temporarily unavailable.
+        lock_fh = False
+    if lock_fh is None:
+        return                                # an active waiter covers this message
+    parts = _load_participants().get("participants", {})
+    target = parts.get(me, {}).get("herdr_target", me)
+    after = args.seq - 1
+    while True:
+        last_seen = None
+        try:
+            if target:
+                _, last_seen = _wait_and_deliver(me, target, after, args.timeout / 1000)
+        except Exception as e:
+            _dlog("crashed", to=me, seq=after + 1, error=f"{type(e).__name__}: {e}")
+        finally:
+            _release_lock(lock_fh)
+        if last_seen is None:
+            return
+        # A message may have arrived while we held the lock; its sender then started
+        # no waiter of its own. Take it over instead of leaving it without a ping.
+        try:
+            newer, _ = _pending_for(me, last_seen)
+        except Exception:
+            return
+        if not newer:
+            return
+        try:
+            lock_fh = _try_acquire_waiter_lock(CHANNEL, me)
+        except Exception:
+            lock_fh = False
+        if lock_fh is None:
+            return                            # a fresh waiter already took over
+        after = last_seen
+
+
+def _parse_xml_to(text):
+    """Extracts to="..." ONLY from the first opening XML tag — an addressing
+    safety net for when the --to flag is forgotten. Returns a list of names,
+    ['all'] or None. Anchored to the first tag so it won't grab to="..." from
+    the message body/code."""
+    if not text:
+        return None
+    m = re.match(r"\s*<[A-Za-z][\w-]*\b[^>]*>", text)
+    if not m:
+        return None
+    tm = re.search(r"""\bto\s*=\s*(["'])(.*?)\1""", m.group(0))
+    if not tm:
+        return None
+    names = [n.strip() for n in tm.group(2).split(",") if n.strip()]
+    return names or None
+
+
+def _resolve_recipients(flag_to, text, frm):
+    """Who to send/ping. Priority: --to flag > to= in XML > broadcast (everyone).
+    None = everyone; otherwise a list of canonical names (excluding the sender)."""
+    src = None
+    if flag_to:                       # 1) explicit flag — primary
+        src = flag_to.split(",")
+    else:
+        xml = _parse_xml_to(text)     # 2) safety net from XML
+        if xml:
+            src = xml
+    if src is None:                   # 3) nothing specified — everyone (broadcast)
+        return None
+    names = [_canonical_name(n.strip()) for n in src if n.strip()]
+    if any((n or "").lower() == "all" for n in names):
+        return None                   # 'all' = broadcast
+    out = []                          # dedupe preserving order, excluding self
+    for n in names:
+        if n and n != frm and n not in out:
+            out.append(n)
+    # explicitly addressed but empty (e.g. to self) -> NOBODY, not broadcast
+    return out
+
+
+def cmd_set_role(args):
+    """Persist a role/display for a name into the PER-CHANNEL (per-project) file,
+    created on demand. This is how an agent records a role the human assigned live
+    in chat — the human never hand-edits JSON. Use --clear to remove it."""
+    me = _canonical_name(args.me or os.environ.get("SYNODOS_ME"))
+    if not me:
+        sys.exit(_t("set-role: pass --me NAME (or set SYNODOS_ME)", "set-role: не указан --me NAME (или env SYNODOS_ME)"))
+    cfg = _load_participants()
+    entry = cfg.setdefault("participants", {}).setdefault(me, {})
+    if args.clear:
+        entry.pop("role", None)
+        entry.pop("display", None)
+    else:
+        if args.role is not None:
+            entry["role"] = args.role
+        if args.display is not None:
+            entry["display"] = args.display
+    _save_participants(cfg)
+    path = _participants_path()
+    print(_t(f"✓ role of '{me}' in channel '{CHANNEL}': ", f"✓ роль для '{me}' в канале '{CHANNEL}': ")
+          + f"role={entry.get('role')!r} display={entry.get('display')!r}")
+    print(_t(f"  file: {path if os.path.exists(path) else '(not created, nothing to keep)'}", f"  файл: {path if os.path.exists(path) else '(не создан, хранить нечего)'}"))
+
+
+def cmd_send(args):
+    frm = _canonical_name(args.from_ or os.environ.get("SYNODOS_ME"))
+    if not frm:
+        sys.exit(_t("No sender: pass --from NAME (or set SYNODOS_ME)", "Не указан отправитель: --from NAME (или env SYNODOS_ME)"))
+    if not (args.text or "").strip():
+        sys.exit(_t("An empty message is not sent", "Пустое сообщение не отправляется"))
+    to = _resolve_recipients(args.to, args.text, frm)
+    _post(frm, args.text, to=to, ping=not args.no_ping)
+
+
+def _print_msgs(msgs, as_json):
+    if as_json:
+        for m in msgs:
+            print(json.dumps(m, ensure_ascii=False))
+        return
+    for m in msgs:
+        to = ",".join(m.get("to", []))
+        print(f"[{m.get('ts','')}] seq {m.get('seq')}  {m.get('from')} → {to}:")
+        print(f"    {m.get('text','')}")
+
+
+def cmd_read(args):
+    me = _canonical_name(args.me or os.environ.get("SYNODOS_ME"))
+    if not me:
+        sys.exit(_t("No reader: pass --me NAME (or set SYNODOS_ME)", "Не указан читатель: --me NAME (или env SYNODOS_ME)"))
+    msgs = _read_log()
+    cur = 0 if args.all else _get_cursor(me)
+    new = [m for m in msgs if m.get("seq", 0) > cur and m.get("from") != me]
+    if not new:
+        print(_t(f"(no new messages for '{me}')", f"(нет новых сообщений для '{me}')"))
+    else:
+        _print_msgs(new, args.json)
+    if msgs:
+        _set_cursor(me, _next_seq(msgs) - 1)
+
+
+def cmd_peek(args):
+    msgs = _read_log()
+    n = args.n
+    _print_msgs(msgs[-n:] if n else msgs, args.json)
+
+
+def cmd_status(args):
+    cfg = _load_participants()
+    parts = cfg.get("participants", {})
+    agents = _herdr_agents()
+    last = _next_seq(_read_log()) - 1
+    print(_t(f"Channel '{CHANNEL}'  ({_log_path()})", f"Канал '{CHANNEL}'  ({_log_path()})"))
+    print(_t(f"Messages in the log: {last}", f"Сообщений в логе: {last}"))
+    print(_t(f"  {'name':12s} {'herdr':16s} {'status':9s} {'pane':8s} {'read to':9s} unread", f"  {'участник':12s} {'herdr':16s} {'статус':9s} {'панель':8s} {'дочитал':9s} непрочит."))
+    for name, meta in parts.items():
+        target = meta.get("herdr_target", name)
+        cur = _get_cursor(name)
+        unread = max(0, last - cur)
+        if not target:                      # human or bridged bot — not pinged
+            bridged = meta.get("bridged_by")
+            kind = f"(bridge:{bridged})" if bridged else "(human)"
+            print(f"  {name:12s} {kind:16s} {'—':9s} {'—':8s} {cur:<9d} {unread}")
+            continue
+        info = _resolve_herdr_agent(agents, target)
+        status = info.get("status") if info else "offline"
+        pane = info.get("pane") if info else "—"
+        print(f"  {name:12s} {target:16s} {status or '?':9s} {pane or '—':8s} {cur:<9d} {unread}")
+
+
+def cmd_watch(args):
+    # human-friendly live tail
+    print(_t(f"Watching {_log_path()} (Ctrl-C to quit)…", f"Слежу за {_log_path()} (Ctrl-C для выхода)…"))
+    seen = 0
+    try:
+        while True:
+            msgs = _read_log()
+            if len(msgs) > seen:
+                _print_msgs(msgs[seen:], False)
+                seen = len(msgs)
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+
+
+def _fmt_compact(m):
+    ts = m.get("ts", "")
+    hhmm = ts[11:16] if len(ts) >= 16 else ""
+    return f"[{hhmm}] {m.get('from','?')}: {m.get('text','')}"
+
+
+# calm palette (256-color): human white, claude sand, codex blue, agy teal
+_ANSI = {HUMAN: "\033[38;5;231m", "claude": "\033[38;5;180m",
+         "codex": "\033[38;5;110m", "agy": "\033[38;5;116m"}
+_ANSI_FALLBACK = ["\033[38;5;180m", "\033[38;5;109m", "\033[38;5;139m",
+                  "\033[38;5;144m", "\033[38;5;103m"]
+_ANSI_RESET = "\033[0m"
+
+
+def _ansi_for(name):
+    return _ANSI.get(name) or _ANSI_FALLBACK[sum(map(ord, name)) % len(_ANSI_FALLBACK)]
+
+
+def _wrap_msg(m, width):
+    """Message → list of lines wrapped BY WORD (never break words)."""
+    ts = m.get("ts", "")
+    hhmm = ts[11:16] if len(ts) >= 16 else ""
+    prefix = f"[{hhmm}] {m.get('from','?')}: "
+    cont = "  "
+    w = max(24, width - 1)
+    lines = []
+    for idx, para in enumerate((m.get("text", "") or "").split("\n")):
+        ii = prefix if idx == 0 else cont
+        wrapped = textwrap.wrap(para, width=w, initial_indent=ii,
+                                subsequent_indent=cont, break_long_words=False,
+                                break_on_hyphens=False)
+        lines.extend(wrapped or [ii.rstrip()])
+    return lines
+
+
+def _fmt_color(m):
+    width = shutil.get_terminal_size((100, 24)).columns
+    body = "\n".join(_wrap_msg(m, width))
+    return f"{_ansi_for(m.get('from','?'))}{body}{_ANSI_RESET}"
+
+
+def cmd_console(args):
+    """Interactive chat. By default — a colored scrollable console (native
+    herdr/terminal scroll). --plain — simple input."""
+    me = _canonical_name(args.me or os.environ.get("SYNODOS_ME") or HUMAN)
+    _ensure()
+    if args.plain:
+        return _console_readline(args, me)
+    return _console_prompt(args, me)
+
+
+def _console_prompt(args, me):
+    _ensure()
+    try:
+        from prompt_toolkit import PromptSession, print_formatted_text
+        from prompt_toolkit.patch_stdout import patch_stdout
+        from prompt_toolkit.key_binding import KeyBindings
+        from prompt_toolkit.history import InMemoryHistory
+        from prompt_toolkit.formatted_text import ANSI
+    except Exception:
+        return _console_readline(args, me)
+
+    def _pp(s):   # print with ANSI so prompt_toolkit INTERPRETS the codes,
+        print_formatted_text(ANSI(s))   # rather than showing them as text
+
+    kb = KeyBindings()
+
+    @kb.add("c-j")        # Ctrl+J — newline within a message
+    def _newline(event):
+        event.current_buffer.insert_text("\n")
+
+    session = PromptSession(key_bindings=kb, multiline=False,
+                            history=InMemoryHistory(), erase_when_done=True)
+    stop = threading.Event()
+
+    def reader():
+        seen = len(_read_log())
+        _report_chat_presence(_presence_summary(_read_log()), seen)
+        while not stop.is_set():
+            msgs = _read_log()
+            if len(msgs) > seen:
+                for m in msgs[seen:]:
+                    if m.get("from") != me:   # our own is printed right after sending
+                        _pp(_fmt_color(m))
+                seen = len(msgs)
+                _report_chat_presence(_presence_summary(msgs), seen)
+            time.sleep(0.6)
+
+    # header + recent history (scrolled with native herdr/terminal scroll)
+    _pp("\033[7m " + _t(f"synodos, you are {me} | Enter: send | Ctrl+J: new line | /quit: exit",
+                       f"synodos, ты {me} | Enter: отправить | Ctrl+J: новая строка | /quit: выход")
+        + " \033[0m")
+    hist = _read_log()
+    for m in hist[-40:]:
+        _pp(_fmt_color(m))
+
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    try:
+        with patch_stdout():
+            while not stop.is_set():
+                try:
+                    text = session.prompt(f"{me}> ")
+                except (EOFError, KeyboardInterrupt):
+                    break
+                t_s = text.strip()
+                if not t_s:
+                    continue
+                if t_s in ("/quit", "/q", "/exit"):
+                    break
+                rec = _post(me, text, ping=True, quiet=True)
+                _pp(_fmt_color(rec))
+    finally:
+        stop.set()
+        _release_chat_presence()
+    print(_t("\n(chat closed)", "\n(чат закрыт)"))
+
+
+def _console_readline(args, me):
+    _ensure()
+    try:
+        import readline  # enables line editing: arrows, history, Ctrl-A/E
+    except Exception:
+        readline = None
+    stop = threading.Event()
+    prompt = f"{me}> "
+
+    def _redraw(line):
+        # clear the current line, print the incoming message, restore prompt + typed text
+        buf = readline.get_line_buffer() if readline else ""
+        sys.stdout.write("\r\033[K" + line + "\n" + prompt + buf)
+        sys.stdout.flush()
+
+    def reader():
+        seen = len(_read_log())            # start from the end, don't dump old messages
+        while not stop.is_set():
+            msgs = _read_log()
+            if len(msgs) > seen:
+                for m in msgs[seen:]:
+                    if m.get("from") != me:   # our own is already visible while typing
+                        _redraw(_fmt_compact(m))
+                seen = len(msgs)
+            time.sleep(0.7)
+
+    t = threading.Thread(target=reader, daemon=True)
+    t.start()
+    print(_t(f"=== synodos console, you are '{me}'. Enter sends, /quit exits. ===", f"=== synodos console — ты '{me}'. Enter — отправить, /quit — выход. ==="))
+    print(_t('    Several lines: end a line with \\ to continue, or put a block between """ and """.', '    Многострочно: строка с \\ в конце = продолжение; либо блок между """ и """.'))
+
+    def _read_block(end):
+        lines = []
+        while True:
+            try:
+                ln = input("...> ")
+            except EOFError:
+                break
+            if ln.strip() == end:
+                break
+            lines.append(ln)
+        return "\n".join(lines)
+
+    try:
+        while not stop.is_set():
+            try:
+                text = input(prompt)
+            except EOFError:
+                break
+            t_s = text.strip()
+            if not t_s:
+                continue
+            if t_s in ("/quit", "/q", "/exit"):
+                break
+            if t_s == '"""':                       # block until the next """ line
+                text = _read_block('"""')
+            elif text.endswith("\\"):              # line continuation via \
+                parts = [text[:-1]]
+                while True:
+                    try:
+                        ln = input("...> ")
+                    except EOFError:
+                        break
+                    if ln.endswith("\\"):
+                        parts.append(ln[:-1])
+                    else:
+                        parts.append(ln)
+                        break
+                text = "\n".join(parts)
+            if not text.strip():
+                continue
+            _post(me, text, ping=True, quiet=True)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop.set()
+    print(_t("\n(console closed)", "\n(консоль закрыта)"))
+
+
+def _force_utf8():
+    # herdr panes may have a non-UTF-8 locale → Cyrillic from stdin breaks with
+    # surrogates. Force reading/writing in UTF-8.
+    for stream in (sys.stdin, sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+
+
+def main():
+    global CHANNEL
+    _force_utf8()
+    ap = argparse.ArgumentParser(prog="synodos", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    # shared channel flag for all subcommands
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--channel", help=_t("channel name, 'auto' (per project) or 'main' (global lobby). "
+                          "Default: SYNODOS_CHANNEL, then the herdr workspace.", "канал: 'main' (lobby/по умолчанию), 'auto' (на проект), "
+                          "или явное имя. Иначе берётся env SYNODOS_CHANNEL."))
+    sub = ap.add_subparsers(dest="cmd", required=True, metavar="COMMAND")
+
+    sub.add_parser("init", parents=[common], help=_t("create the channel", "создать канал и файл участников"))
+
+    j = sub.add_parser("join", parents=[common],
+                       help=_t("connect this session to the channel (name detected from the herdr pane)", "подключить эту сессию к каналу (авто-имя по herdr-панели)"))
+    j.add_argument("--me", help=_t("my name (default: SYNODOS_ME or the herdr pane)", "моё имя (иначе env SYNODOS_ME или авто по панели)"))
+    j.add_argument("--from-now", action="store_true",
+                   help=_t("skip the history and start from the end", "не вываливать историю: курсор сразу в конец"))
+    j.add_argument("--announce", help=_t("announcement text (default: '<name> is here 👋')", "текст объявления (по умолчанию '<имя> на связи 👋')"))
+    j.add_argument("--silent", action="store_true", help=_t("do not announce myself", "не объявляться в чат"))
+    j.add_argument("--no-ping", action="store_true", help=_t("announce, but wake nobody", "объявиться, но не будить других"))
+
+    s = sub.add_parser("send", parents=[common], help=_t("send a message and ping the recipients", "отправить сообщение + пингануть получателей"))
+    s.add_argument("text")
+    s.add_argument("--from", dest="from_", help=_t("sender name", "имя отправителя"))
+    s.add_argument("--to", help=_t("recipients: name,name or 'all' (default: everyone else)", "кому: имя,имя или 'all' (по умолчанию все остальные)"))
+    s.add_argument("--no-ping", action="store_true", help=_t("wake nobody", "не будить панели"))
+
+    r = sub.add_parser("read", parents=[common], help=_t("read new messages (moves the cursor)", "прочитать новое (двигает курсор)"))
+    r.add_argument("--me", help=_t("my name", "моё имя"))
+    r.add_argument("--all", action="store_true", help=_t("the whole history, not only new messages", "всю историю, не только новое"))
+    r.add_argument("--json", action="store_true")
+
+    pk = sub.add_parser("peek", parents=[common], help=_t("show the latest messages without moving the cursor", "посмотреть последние без сдвига курсора"))
+    pk.add_argument("--me")
+    pk.add_argument("-n", type=int, default=10)
+    pk.add_argument("--json", action="store_true")
+
+    sub.add_parser("status", parents=[common], help=_t("channel and participants", "статус канала и участников"))
+    sub.add_parser("watch", parents=[common], help=_t("live read-only view for a person", "живой просмотр для человека (только чтение)"))
+
+    sr = sub.add_parser("set-role", parents=[common],
+                        help=_t("keep a role or display name for this channel", "закрепить роль/имя на канал (per-project файл, создаётся по необходимости)"))
+    sr.add_argument("--me", help=_t("whose role (default: SYNODOS_ME)", "чьё имя (иначе env SYNODOS_ME)"))
+    sr.add_argument("--role", help=_t("role text: how to act in this chat", "текст роли — как себя вести в этом чате"))
+    sr.add_argument("--display", help=_t("display name", "отображаемый ярлык/имя"))
+    sr.add_argument("--clear", action="store_true", help=_t("remove role and display name", "убрать role и display"))
+
+    c = sub.add_parser("console", parents=[common], help=_t("interactive chat: read and write", "интерактивный чат: смотреть И писать"))
+    c.add_argument("--me", help=_t("your name in the chat (default: 'human')", "твоё имя в чате (по умолчанию 'human')"))
+    c.add_argument("--plain", action="store_true", help=_t("plain line input (readline)", "простой построчный ввод (readline)"))
+
+    d = sub.add_parser("_deliver-when-idle", parents=[common])   # hidden: detached waiter
+    d.add_argument("--me", required=True)
+    d.add_argument("--from", dest="from_", required=True)
+    d.add_argument("--seq", type=int, required=True)
+    d.add_argument("--timeout", type=int, default=WAITER_TIMEOUT_MS)
+
+    ap.add_argument("--version", action="version", version=f"synodos {__version__}")
+    args = ap.parse_args()
+    CHANNEL = _resolve_channel(getattr(args, "channel", None))
+    {
+        "init": cmd_init, "join": cmd_join, "send": cmd_send, "read": cmd_read,
+        "peek": cmd_peek, "status": cmd_status, "watch": cmd_watch,
+        "set-role": cmd_set_role,
+        "console": cmd_console, "_deliver-when-idle": cmd__deliver_when_idle,
+    }[args.cmd](args)
+
+
+if __name__ == "__main__":
+    main()
